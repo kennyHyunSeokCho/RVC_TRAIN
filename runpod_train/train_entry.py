@@ -6,6 +6,10 @@ import json
 from pathlib import Path
 
 import yaml
+import librosa
+import soundfile as sf
+import numpy as np
+import shutil
 from glob import glob
 
 from runpod_train.s3_io import download_uid_dataset, upload_artifacts
@@ -74,6 +78,84 @@ def resolve_dataset_base_dir(project_root: Path) -> Path:
     return base
 
 
+def _collect_audio_files(root_dir: Path):
+    audio_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg"}
+    candidates = []
+    for p in root_dir.iterdir():
+        if p.is_file() and p.suffix.lower() in audio_exts:
+            candidates.append(p)
+    uploads = root_dir / "uploads"
+    if uploads.exists() and uploads.is_dir():
+        for p in uploads.rglob("*"):
+            if p.is_file() and p.suffix.lower() in audio_exts:
+                candidates.append(p)
+    return candidates
+
+
+def ensure_numeric_sid_structure(root_dir: Path, sample_rate: int) -> Path:
+    """
+    전처리기는 입력 루트 하위에 숫자 폴더(SID) 구조를 기대한다.
+    예) <dataset_root>/0/*.wav
+    이 함수를 통해 루트에 오디오가 바로 있으면 0/ 아래로 이동시킨다.
+    """
+    # 이미 숫자 폴더가 있으면 그대로 사용
+    numeric_dirs = [p for p in root_dir.iterdir() if p.is_dir() and p.name.isdigit()]
+    if numeric_dirs:
+        return root_dir
+    # 그렇지 않다면 0 폴더로 정규화
+    target = root_dir / "0"
+    target.mkdir(parents=True, exist_ok=True)
+    # 원본 후보 수집 후 ffmpeg로 재인코딩(비유한/비유효 샘플 정리)
+    sources = _collect_audio_files(root_dir)
+    for idx, src in enumerate(sorted(sources)):
+        out = target / f"{idx:04d}.wav"
+        try:
+            # ffmpeg로 48kHz, mono, PCM 16비트 재인코딩
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-i",
+                    str(src),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    str(sample_rate),
+                    "-c:a",
+                    "pcm_s16le",
+                    str(out),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            # ffmpeg 실패 시 파이썬 경로로 재인코딩
+            try:
+                y, sr = librosa.load(str(src), sr=sample_rate, mono=True)
+                # NaN/Inf 제거
+                if not np.isfinite(y).all():
+                    y = np.nan_to_num(y, nan=0.0, posinf=0.0, neginf=0.0)
+                sf.write(str(out), y, sample_rate, subtype="PCM_16")
+            except Exception:
+                continue
+
+    # 원본 uploads 폴더는 제거하여 전처리가 원천 파일을 다시 집지 않도록 함
+    uploads = root_dir / "uploads"
+    if uploads.exists() and uploads.is_dir():
+        shutil.rmtree(uploads, ignore_errors=True)
+
+    # 루트에 남아있는 원본 오디오 파일도 제거(이관 후)
+    for p in list(root_dir.iterdir()):
+        if p.is_file() and p.suffix.lower() in {".wav", ".mp3", ".flac", ".m4a", ".ogg"}:
+            try:
+                p.unlink(missing_ok=True)
+            except Exception:
+                pass
+    return root_dir
+
+
 def run_preprocess(cfg: dict, project_root: Path, logs_dir: Path, dataset_path: str):
     # 전처리 수행 (이미 완료된 경우 스킵 옵션)
     exp_dir = logs_dir / cfg["model_name"]
@@ -86,6 +168,11 @@ def run_preprocess(cfg: dict, project_root: Path, logs_dir: Path, dataset_path: 
             return
 
     preprocess_script = project_root / "rvc" / "train" / "preprocess" / "preprocess.py"
+    # normalization_mode 안전 모드: 'post'는 무음 구간에서 NaN을 유발할 수 있으므로 'pre'로 강제
+    normalization_mode = cfg.get("normalization_mode", "post")
+    if normalization_mode == "post":
+        normalization_mode = "pre"
+
     cmd = [
         sys.executable,
         str(preprocess_script),
@@ -99,10 +186,14 @@ def run_preprocess(cfg: dict, project_root: Path, logs_dir: Path, dataset_path: 
         str(cfg.get("reduction_strength", 0.0)),
         str(cfg.get("chunk_len", 3.0)),
         str(cfg.get("overlap_len", 0.3)),
-        str(cfg.get("normalization_mode", "post")),
+        str(normalization_mode),
     ]
     print("[INFO] 전처리 실행:", " ".join(cmd))
     subprocess.run(cmd, check=True, cwd=str(project_root))
+    # 전처리 산출물 개수 점검
+    slices = list((exp_dir / "sliced_audios").glob("*.wav"))
+    if len(slices) < 3:
+        print(f"[WARN] 전처리 산출물이 적습니다. sliced_audios={len(slices)}. chunk_len을 줄이거나 원본 오디오를 점검하세요.")
 
 
 def run_extract(cfg: dict, project_root: Path, logs_dir: Path):
@@ -111,6 +202,19 @@ def run_extract(cfg: dict, project_root: Path, logs_dir: Path):
     extracted = exp_dir / "extracted"
     f0_dir = exp_dir / "f0"
     f0v_dir = exp_dir / "f0_voiced"
+
+    # RMVPE 등 predictor 모델 선행 다운로드(없을 때)
+    try:
+        rmvpe_path = project_root / "rvc" / "models" / "predictors" / "rmvpe.pt"
+        if not rmvpe_path.exists():
+            from rvc.lib.tools.prerequisites_download import prequisites_download_pipeline
+
+            print("[INFO] predictor 모델 다운로드 시작 (rmvpe 등)…")
+            prequisites_download_pipeline(
+                pretraineds_hifigan=False, models=True, exe=False
+            )
+    except Exception as e:
+        print(f"[WARN] predictor 사전 다운로드 실패: {e}. 진행은 계속합니다.")
 
     if cfg.get("skip_extract_if_exists", True):
         if extracted.exists() and path_exists_and_nonempty(extracted, "*.npy") and f0_dir.exists() and path_exists_and_nonempty(f0_dir, "*.npy") and f0v_dir.exists() and path_exists_and_nonempty(f0v_dir, "*.npy"):
@@ -160,6 +264,23 @@ def run_train(cfg: dict, project_root: Path):
     # Epoch 고정: 항상 500으로 설정
     cfg["total_epoch"] = 500
 
+    # 데이터 수에 따라 batch_size 자동 조정(최소 3배치 확보)
+    try:
+        exp_dir = project_root / "logs" / cfg["model_name"]
+        sliced = list((exp_dir / "sliced_audios").glob("*.wav"))
+        num_items = len(sliced)
+        if num_items > 0:
+            target_batches = 3
+            auto_bs = max(1, num_items // target_batches)
+            if cfg.get("batch_size", 6) > auto_bs:
+                print(f"[INFO] 데이터 수가 적어 batch_size를 {cfg.get('batch_size',6)}→{auto_bs}로 자동 조정합니다. (items={num_items})")
+                cfg["batch_size"] = auto_bs
+    except Exception:
+        pass
+
+    # best epoch 저장 비활성화 (디스크 절약)
+    os.environ["SAVE_BEST_EPOCH"] = "0"
+
     cmd = [
         sys.executable,
         str(train_script),
@@ -185,16 +306,13 @@ def run_train(cfg: dict, project_root: Path):
 
 
 def rename_artifacts_to_uid(uid: str, logs_dir: Path):
-    # 최신 G_*.pth를 uid.pth로 복사, 인덱스는 uid.index로 이미 생성됨
+    # 최신 G_*.pth를 uid.pth로 이동, 인덱스는 uid.index로 이미 생성됨
     exp_dir = logs_dir / uid
     pths = sorted((exp_dir).glob("G_*.pth"), key=lambda p: p.stat().st_mtime, reverse=True)
     if pths:
         target = exp_dir / f"{uid}.pth"
         if not target.exists():
-            # 파일 복사 (원본 유지)
-            import shutil
-
-            shutil.copy2(pths[0], target)
+            os.replace(pths[0], target)
             print(f"[INFO] 최종 체크포인트를 {target.name} 으로 저장했습니다.")
 
 
@@ -277,8 +395,8 @@ def main():
     delete_after_upload = getattr(args, "delete_after_upload", None)
 
     if uid:
-        # model_name이 지정되지 않았다면 uid로 설정
-        cfg["model_name"] = cfg.get("model_name") or uid
+        # 모델명은 항상 uid로 강제 (산출물 이름 통일)
+        cfg["model_name"] = uid
 
         # s3_download 기본값: True
         if s3_download is None:
@@ -295,9 +413,17 @@ def main():
             uid_dir = base_dir / uid
             uid_dir.mkdir(parents=True, exist_ok=True)
             print(f"[INFO] S3에서 UID 데이터셋 다운로드: uid={uid}")
-            download_uid_dataset(uid, uid_dir)
-            dataset_path = str(uid_dir)
-            cfg["dataset_path"] = dataset_path
+            try:
+                download_uid_dataset(uid, uid_dir)
+                ensure_numeric_sid_structure(uid_dir, cfg["sample_rate"])
+                dataset_path = str(uid_dir)
+                cfg["dataset_path"] = dataset_path
+            except FileNotFoundError as notfound:
+                print(f"[WARN] {notfound}")
+                if cfg.get("dataset_path") and os.path.isdir(cfg["dataset_path"]):
+                    print("[INFO] 로컬 dataset_path로 대체하여 진행합니다:", cfg["dataset_path"]) 
+                else:
+                    raise
 
     # 디렉토리 준비
     (logs_dir / cfg["model_name"]).mkdir(parents=True, exist_ok=True)

@@ -37,12 +37,17 @@ if [[ ! -f "${ENV_FILE}" ]]; then
   cat > "${ENV_FILE}" <<'EOF'
 # Applio Runpod/Colab 환경 변수 (.env)
 # 값을 채운 뒤 `source runpod_train/.env` 또는 start.sh가 자동으로 로드합니다.
-AWS_ACCESS_KEY_ID=
-AWS_SECRET_ACCESS_KEY=
+AWS_ACCESS_KEY_ID=your-aws-access-key-id
+AWS_SECRET_ACCESS_KEY=your-aws-secret-access-key
 AWS_DEFAULT_REGION=ap-southeast-2
-S3_BUCKET_NAME=
-S3_DATA_PREFIX=voice_blend/uploads/
+
+S3_BUCKET_NAME=your-s3-bucket-name
+S3_DATA_PREFIX=voice_blend
 S3_MODELS_PREFIX=voice_blend/models/
+
+RUNPOD_API_KEY=your-runpod-api-key
+RUNPOD_ENDPOINT_ID=your-serverless-endpoint-id
+
 ARTIFACT_EXTS=.pth,.index
 
 EOF
@@ -81,39 +86,60 @@ source "${ENV_FILE}"
 set +a
 
 echo "[INFO] pip 업그레이드 및 필수 패키지 설치"
-python -m pip install --upgrade pip
-pip install --no-cache-dir -r runpod_train/requirements.txt
+python -m pip install --upgrade pip --root-user-action=ignore
+pip install --no-cache-dir -r runpod_train/requirements.txt --root-user-action=ignore
 
-if python - <<'PY'
+if python - <<'PY' | grep -q "torch-missing"; then
 try:
     import torch  # noqa
     print("torch-found")
 except Exception:
     print("torch-missing")
 PY
- | grep -q "torch-missing"; then
   echo "[WARN] PyTorch 미설치 감지. 환경에 맞춰 직접 설치하세요 (Runpod는 기본 설치됨)."
 fi
 
-if printf '%s\n' "${EXTRA_ARGS[@]:-}" | grep -q "--api"; then
-  echo "[INFO] FastAPI 서버 모드로 실행 (기본 포트 8888)"
+# torchvision 충돌 회피: 사용하지 않으므로 설치되어 있고 버전 불일치 시 제거
+if [[ "${KEEP_TORCHVISION:-false}" != "true" ]]; then
+  TV_CHECK=$(python - <<'PY'
+try:
+    import torch, torchvision
+    t = torch.__version__.split('+')[0]
+    v = torchvision.__version__.split('+')[0]
+    print(f"tv-present {t} {v}")
+except Exception:
+    print("tv-absent")
+PY
+  )
+  if echo "$TV_CHECK" | grep -q "tv-present"; then
+    T_VER=$(echo "$TV_CHECK" | awk '{print $2}')
+    V_VER=$(echo "$TV_CHECK" | awk '{print $3}')
+    if [[ "$T_VER" != "$V_VER" ]]; then
+      echo "[INFO] torchvision(${V_VER}) ↔ torch(${T_VER}) 버전 불일치 감지 → torchvision 제거"
+      pip uninstall -y torchvision || true
+    fi
+  fi
+fi
+
+if printf '%s\n' "${EXTRA_ARGS[@]:-}" | grep -q -- "--api"; then
+  echo "[INFO] FastAPI 서버 모드로 실행 (기본 포트 8000)"
   # 기본값
   HOST=0.0.0.0
-  PORT=8888
+  PORT=8000
   for ((i=0; i<${#EXTRA_ARGS[@]}; i++)); do
     case "${EXTRA_ARGS[$i]}" in
       --host)
         HOST=${EXTRA_ARGS[$((i+1))]:-0.0.0.0}
         ;;
       --port)
-        PORT=${EXTRA_ARGS[$((i+1))]:-8888}
+        PORT=${EXTRA_ARGS[$((i+1))]:-8000}
         ;;
     esac
   done
   uvicorn runpod_train.api_server:app --host "$HOST" --port "$PORT"
 else
   echo "[INFO] 학습 파이프라인 실행"
-  python runpod_train/train_entry.py --config "${CONFIG_PATH}" "${EXTRA_ARGS[@]:-}"
+  python -m runpod_train.train_entry --config "${CONFIG_PATH}" "${EXTRA_ARGS[@]:-}"
 fi
 
 

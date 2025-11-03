@@ -68,6 +68,7 @@ g_lr_coeff = 1.0
 d_step_per_g_step = 1
 multiscale_mel_loss = False
 bf16_adamw = False
+save_best_epoch_flag = os.environ.get("SAVE_BEST_EPOCH", "1").lower() in ("1","true","yes","y")
 
 current_dir = os.getcwd()
 
@@ -964,20 +965,21 @@ def train_and_evaluate(
                 )
                 done = True
             else:
-                print(
-                    f"New best epoch {epoch} with smoothed loss_g {smoothed_value_gen:.3f} and loss_d {smoothed_value_disc:.3f}"
-                )
-                old_model_files = glob.glob(
-                    os.path.join(experiment_dir, f"{model_name}_*e_*s_best_epoch.pth")
-                )
-                for file in old_model_files:
-                    model_del.append(file)
-                model_add.append(
-                    os.path.join(
-                        experiment_dir,
-                        f"{model_name}_{epoch}e_{global_step}s_best_epoch.pth",
+                if save_best_epoch_flag:
+                    print(
+                        f"New best epoch {epoch} with smoothed loss_g {smoothed_value_gen:.3f} and loss_d {smoothed_value_disc:.3f}"
                     )
-                )
+                    old_model_files = glob.glob(
+                        os.path.join(experiment_dir, f"{model_name}_*e_*s_best_epoch.pth")
+                    )
+                    for file in old_model_files:
+                        model_del.append(file)
+                    model_add.append(
+                        os.path.join(
+                            experiment_dir,
+                            f"{model_name}_{epoch}e_{global_step}s_best_epoch.pth",
+                        )
+                    )
 
         # Print training progress
         lowest_value_rounded = float(lowest_value["value"])

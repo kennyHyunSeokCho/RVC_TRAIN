@@ -5,6 +5,7 @@ from typing import Iterable, List
 
 import boto3
 from botocore.config import Config as BotoConfig
+from botocore.exceptions import ClientError
 
 
 def _get_s3_client():
@@ -37,6 +38,17 @@ def list_objects(bucket: str, prefix: str) -> List[dict]:
     return results
 
 
+def object_exists(bucket: str, key: str) -> bool:
+    s3 = _get_s3_client()
+    try:
+        s3.head_object(Bucket=bucket, Key=key)
+        return True
+    except ClientError as e:
+        if e.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404 or e.response.get("Error", {}).get("Code") in {"404", "NoSuchKey"}:
+            return False
+        raise
+
+
 def download_objects(bucket: str, keys: Iterable[str], dest_dir: Path):
     s3 = _get_s3_client()
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -62,12 +74,46 @@ def download_uid_dataset(uid: str, dataset_dir: Path) -> List[Path]:
     if not bucket or not data_prefix:
         raise RuntimeError("S3_BUCKET_NAME / S3_DATA_PREFIX 환경변수가 필요합니다.")
 
-    prefix = f"{data_prefix.rstrip('/')}/{uid}/"
-    objs = list_objects(bucket, prefix)
+    base = data_prefix.rstrip("/")
+    # base가 .../uploads 로 끝나면 업로드 없는 루트도 함께 시도
+    roots = [base]
+    if base.endswith("/uploads"):
+        roots.append(base[: -len("/uploads")])
+    # 다양한 레이아웃 지원: 
+    # 1) {base}/uploads/{uid}/...
+    # 2) {base}/{uid}/uploads/...
+    # 3) {base}/{uid}/...
+    candidate_prefixes = []
+    for root in roots:
+        candidate_prefixes.extend(
+            [
+                f"{root}/uploads/{uid}/",
+                f"{root}/{uid}/uploads/",
+                f"{root}/{uid}/",
+            ]
+        )
+
+    objs = []
+    chosen_prefix = None
+    for pfx in candidate_prefixes:
+        objs = list_objects(bucket, pfx)
+        if objs:
+            chosen_prefix = pfx
+            break
     if not objs:
-        # 관례적으로 uid/uid.wav 하나만 있는 경우
-        candidate = f"{prefix}{uid}.wav"
-        objs = [{"Key": candidate}]
+        # 단일 파일 후보도 모두 확인
+        for pfx in candidate_prefixes:
+            candidate = f"{pfx}{uid}.wav"
+            if object_exists(bucket, candidate):
+                objs = [{"Key": candidate}]
+                chosen_prefix = pfx
+                break
+    if not objs:
+        layout_hint = " or ".join([f"s3://{bucket}/{pfx}" for pfx in candidate_prefixes])
+        raise FileNotFoundError(
+            f"S3 오브젝트가 없습니다: {layout_hint} (또는 각 경로의 {uid}.wav).\n"
+            f"현재 S3_BUCKET_NAME={bucket}, S3_DATA_PREFIX={data_prefix}."
+        )
 
     audio_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg"}
     keys = [o["Key"] for o in objs if Path(o["Key"]).suffix.lower() in audio_exts]

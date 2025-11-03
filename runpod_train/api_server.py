@@ -38,7 +38,8 @@ def _run_training_job(job_id: str, args: Dict[str, Optional[str]]):
 
     cmd = [
         os.fspath(Path(os.environ.get("PYTHON_BIN", "python"))),
-        os.fspath(project_root / "runpod_train" / "train_entry.py"),
+        "-m",
+        "runpod_train.train_entry",
         "--config",
         os.fspath(project_root / "runpod_train" / "config.yaml"),
     ]

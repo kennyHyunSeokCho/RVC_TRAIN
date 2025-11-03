@@ -20,9 +20,9 @@ cp runpod_train/config.example.yaml runpod_train/config.yaml
 bash runpod_train/start.sh --config runpod_train/config.yaml
 ```
 
-### API 서버 모드 (FastAPI, 기본 8888)
+### API 서버 모드 (FastAPI, 기본 8000)
 ```
-bash runpod_train/start.sh --config runpod_train/config.yaml --api --host 0.0.0.0 --port 8888
+bash runpod_train/start.sh --config runpod_train/config.yaml --api --host 0.0.0.0 --port 8000
 ```
 엔드포인트:
 - GET /health
@@ -31,17 +31,75 @@ bash runpod_train/start.sh --config runpod_train/config.yaml --api --host 0.0.0.
 
 최소 바디 예시(UID만):
 ```
-curl -X POST http://<RUNPOD_HOST>:8888/train \
+curl -X POST http://<RUNPOD_HOST>:8000/train \
   -H 'Content-Type: application/json' \
   -d '{"uid":"123456"}'
 ```
 
 로컬에서 호출 예시:
 ```
-curl -X POST http://<RUNPOD_HOST>:8888/train \
+curl -X POST http://<RUNPOD_HOST>:8000/train \
   -H 'Content-Type: application/json' \
   -d '{"uid":"123456","s3_download":true,"s3_upload":true,"delete_after_upload":true}'
 ```
+
+### 타 프로젝트에서 Runpod에 연결하기 (주소 예: `n7f2zix4pkmdgk`)
+- 서버는 위의 API 모드로 실행되어 있어야 합니다.
+- 접속 URL 형식(둘 중 하나 사용):
+  - 프록시 URL: `https://n7f2zix4pkmdgk-8000.proxy.runpod.net`
+  - 퍼블릭 IP/도메인: `http://<PUBLIC_IP_OR_DOMAIN>:8000`
+
+요청 예시
+- 헬스체크
+```
+curl -s https://n7f2zix4pkmdgk-8000.proxy.runpod.net/health
+```
+
+- 학습 시작(UID 단건)
+```
+curl -X POST https://n7f2zix4pkmdgk-8000.proxy.runpod.net/train \
+  -H 'Content-Type: application/json' \
+  -d '{"uid":"test","s3_download":true,"s3_upload":true,"delete_after_upload":true}'
+# 응답: { "job_id": "<id>", "status": "queued" }
+```
+
+- 작업 상태 조회
+```
+curl -s https://n7f2zix4pkmdgk-8000.proxy.runpod.net/jobs/<job_id>
+```
+
+파이썬(requests) 예시
+```
+import requests
+
+BASE = "https://n7f2zix4pkmdgk-8000.proxy.runpod.net"
+r = requests.post(f"{BASE}/train", json={
+  "uid": "test",
+  "s3_download": True,
+  "s3_upload": True,
+  "delete_after_upload": True
+})
+job_id = r.json()["job_id"]
+print("job_id=", job_id)
+status = requests.get(f"{BASE}/jobs/{job_id}").json()
+print(status)
+```
+
+Node(axios) 예시
+```
+import axios from 'axios';
+const BASE = 'https://n7f2zix4pkmdgk-8000.proxy.runpod.net';
+const { data } = await axios.post(`${BASE}/train`, {
+  uid: 'test', s3_download: true, s3_upload: true, delete_after_upload: true,
+});
+const jobId = data.job_id;
+const status = await axios.get(`${BASE}/jobs/${jobId}`);
+console.log(status.data);
+```
+
+주의사항
+- 프록시 URL은 포트가 포함됩니다(`-8000`). 포트를 변경했다면 `-<PORT>.proxy.runpod.net` 형태로 바꾸세요.
+- S3 관련 환경변수(.env)는 서버 측에 설정되어 있어야 하며, 클라이언트는 UID만 보내면 됩니다.
 
 추가 인자(설정 파일 값 덮어쓰기) 예시:
 ```
